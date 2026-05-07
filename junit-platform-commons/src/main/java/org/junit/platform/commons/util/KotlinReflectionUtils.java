@@ -171,8 +171,12 @@ public class KotlinReflectionUtils {
 
 	public static @Nullable Object invokeKotlinSuspendingFunction(Method method, @Nullable Object target,
 			@Nullable Object[] args) {
-		requireKotlinReflect(method);
-		requireKotlinxCoroutines(method);
+		if (!KotlinFunctionUtils.isCrossClassLoader(method)) {
+			requireKotlinReflect(method);
+			requireKotlinxCoroutines(method);
+		} else {
+		    // fallback for cross-classpath cases does not require kotlin-reflect or kotlinx-coroutines, so just skip
+		}
 		return KotlinFunctionUtils.invokeKotlinSuspendingFunction(method, target, args);
 	}
 

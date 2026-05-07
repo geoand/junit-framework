@@ -21,12 +21,18 @@ import static org.junit.platform.commons.util.ExceptionUtils.throwAsUncheckedExc
 import static org.junit.platform.commons.util.ReflectionUtils.EMPTY_CLASS_ARRAY;
 import static org.junit.platform.commons.util.ReflectionUtils.getUnderlyingCause;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import org.jspecify.annotations.Nullable;
 import org.junit.platform.commons.JUnitException;
@@ -87,6 +93,9 @@ class KotlinFunctionUtils {
 	static @Nullable Object invokeKotlinSuspendingFunction(Method method, @Nullable Object target,
 			@Nullable Object[] args) {
 		try {
+			if (isCrossClassLoader(method)) {
+				return invokeKotlinSuspendingFunctionCrossClassLoader(method, target, args);
+			}
 			return invokeKotlinSuspendingFunction(getKotlinFunction(method), target, args);
 		}
 		catch (InterruptedException e) {
@@ -129,6 +138,160 @@ class KotlinFunctionUtils {
 	private static KFunction<?> getKotlinFunction(Method method) {
 		return Preconditions.notNull(ReflectJvmMapping.getKotlinFunction(method),
 			() -> "Failed to get Kotlin function for method: " + method);
+	}
+
+	// check whether the Continuation parameter was loaded from a different ClassLoader
+	static boolean isCrossClassLoader(Method method) {
+		int parameterCount = method.getParameterCount();
+		if (parameterCount == 0) {
+			return false;
+		}
+		Class<?> lastParam = method.getParameterTypes()[parameterCount - 1];
+		if (!"kotlin.coroutines.Continuation".equals(lastParam.getName())) {
+			return false;
+		}
+		try {
+			Class<?> junitContinuation = Class.forName("kotlin.coroutines.Continuation");
+			return junitContinuation != lastParam;
+		}
+		catch (ClassNotFoundException ex) {
+			return false;
+		}
+	}
+
+	// Invokes a suspending function via Java reflection, when Kotlin reflection cannot be used
+	// due to Continuation being loaded from a different ClassLoader.
+	private static Object invokeKotlinSuspendingFunctionCrossClassLoader(Method method, @Nullable Object target,
+			@Nullable Object[] args) throws InterruptedException {
+		ClassLoader methodClassLoader = method.getDeclaringClass().getClassLoader();
+		try {
+			Class<?> continuationClass = Class.forName("kotlin.coroutines.Continuation", false, methodClassLoader);
+
+			var future = new CompletableFuture<Object>();
+
+			var continuationProxy = Proxy.newProxyInstance(methodClassLoader,
+				new Class<?>[] { continuationClass }, new ContinuationInvocationHandler(future, methodClassLoader));
+
+			int argCount = (args != null) ? args.length : 0;
+			Object[] invokeArgs = new Object[argCount + 1];
+			if (args != null) {
+				System.arraycopy(args, 0, invokeArgs, 0, args.length);
+			}
+			invokeArgs[argCount] = continuationProxy;
+
+			Object result = method.invoke(target, invokeArgs);
+
+			if (isCoroutineSuspended(result, methodClassLoader)) {
+				try {
+					return future.get();
+				}
+				catch (ExecutionException ex) {
+					Throwable cause = ex.getCause();
+					if (cause instanceof RuntimeException runtimeException) {
+						throw runtimeException;
+					}
+					if (cause instanceof Error error) {
+						throw error;
+					}
+					throw new RuntimeException(cause);
+				}
+			}
+
+			return result;
+		}
+		catch (InterruptedException ex) {
+			throw ex;
+		}
+		catch (InvocationTargetException ex) {
+			Throwable cause = ex.getTargetException();
+			if (cause instanceof InterruptedException interruptedException) {
+				throw interruptedException;
+			}
+			throw throwAsUncheckedException(getUnderlyingCause(cause));
+		}
+		catch (Exception ex) {
+			throw throwAsUncheckedException(getUnderlyingCause(ex));
+		}
+	}
+
+	private static boolean isCoroutineSuspended(Object result, ClassLoader classLoader) {
+		try {
+			Class<?> intrinsicsClass = Class.forName("kotlin.coroutines.intrinsics.CoroutineSingletons", false,
+				classLoader);
+			Field field = intrinsicsClass.getDeclaredField("COROUTINE_SUSPENDED");
+			Object coroutineSuspended = field.get(null);
+			return result == coroutineSuspended;
+		}
+		catch (ClassNotFoundException | NoSuchFieldException | IllegalAccessException ex) {
+			return false;
+		}
+	}
+
+	private static final class ContinuationInvocationHandler implements InvocationHandler {
+
+		private final CompletableFuture<Object> future;
+		private final ClassLoader classLoader;
+
+		ContinuationInvocationHandler(CompletableFuture<Object> future, ClassLoader classLoader) {
+			this.future = future;
+			this.classLoader = classLoader;
+		}
+
+		@Override
+		@SuppressWarnings("NullAway")
+		public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+			String methodName = method.getName();
+			// Called when the suspend function completes or throws.
+			if ("resumeWith".equals(methodName) && args.length == 1) {
+				Object result = args[0];
+				if (result != null && result.getClass().getName().equals("kotlin.Result")) {
+					try {
+						Method exceptionOrNull = result.getClass().getMethod("exceptionOrNull");
+						Throwable t = (Throwable) exceptionOrNull.invoke(result);
+						if (t != null) {
+							this.future.completeExceptionally(t);
+						}
+						else {
+							Method getOrThrow = result.getClass().getMethod("getOrThrow");
+							this.future.complete(getOrThrow.invoke(result));
+						}
+					}
+					catch (ReflectiveOperationException ex) {
+						this.future.completeExceptionally(ex);
+					}
+				}
+				else {
+					this.future.complete(result);
+				}
+				return null;
+			}
+			// Provides a CoroutineContext. Prefers `Dispatchers.Default` if available.
+			if ("getContext".equals(methodName) && args.length == 0) {
+				Object dispatcher = tryLoadDefaultDispatcher(this.classLoader);
+				if (dispatcher != null) {
+					return dispatcher;
+				}
+				// Fallback to EmptyCoroutineContext
+				Class<?> emptyContextClass = Class.forName(
+				    "kotlin.coroutines.EmptyCoroutineContext",
+					false,
+					this.classLoader
+				);
+				return emptyContextClass.getDeclaredField("INSTANCE").get(null);
+			}
+			throw new UnsupportedOperationException(methodName);
+		}
+	}
+
+	// Loads Dispatchers.Default from the target ClassLoader, or returns null if unavailable
+	private static @Nullable Object tryLoadDefaultDispatcher(ClassLoader classLoader) {
+		try {
+			Class<?> dispatchersClass = Class.forName("kotlinx.coroutines.Dispatchers", false, classLoader);
+			return dispatchersClass.getDeclaredField("Default").get(null);
+		}
+		catch (Exception ex) {
+			return null;
+		}
 	}
 
 	private KotlinFunctionUtils() {
