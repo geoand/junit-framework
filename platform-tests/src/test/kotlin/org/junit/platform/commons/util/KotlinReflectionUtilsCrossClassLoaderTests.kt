@@ -10,40 +10,43 @@
 
 package org.junit.platform.commons.util
 
-import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.net.URLClassLoader
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
 
 class KotlinReflectionUtilsCrossClassLoaderTests {
-
     @Test
     fun `recognizes suspend function across class loaders`() {
-        val isolatedClassLoader = createIsolatedClassLoader()
-
-        val isolatedContinuation = Class.forName("kotlin.coroutines.Continuation", false, isolatedClassLoader)
-        val isolatedClass =
-            isolatedClassLoader.loadClass(
-                "org.junit.platform.commons.util.SuspendFunctionTestCase"
-            )
-        val method = isolatedClass.getDeclaredMethod("suspendingFunction", isolatedContinuation)
+        val method = loadIsolatedMethod("suspendingFunction")
 
         assertTrue(KotlinReflectionUtils.isKotlinSuspendingFunction(method))
     }
 
     @Test
-    fun `invokes suspend function returning value across class loaders`() {
-        val isolatedClassLoader = createIsolatedClassLoader()
+    fun `gets suspend function return type across class loaders`() {
+        val method = loadIsolatedMethod("suspendingFunction")
 
-        val isolatedContinuation = Class.forName("kotlin.coroutines.Continuation", false, isolatedClassLoader)
-        val isolatedClass =
-            isolatedClassLoader.loadClass(
-                "org.junit.platform.commons.util.SuspendFunctionTestCase"
-            )
-        val method = isolatedClass.getDeclaredMethod("suspendingFunction", isolatedContinuation)
-        val instance = isolatedClass.getDeclaredConstructor().newInstance()
+        assertEquals(String::class.java, KotlinReflectionUtils.getKotlinSuspendingFunctionReturnType(method))
+    }
+
+    @Test
+    fun `gets suspend function returning unit return type across class loaders`() {
+        val method = loadIsolatedMethod("suspendingUnitFunction")
+
+        assertEquals(Void.TYPE, KotlinReflectionUtils.getKotlinSuspendingFunctionReturnType(method))
+    }
+
+    @Test
+    fun `invokes suspend function returning value across class loaders`() {
+        val method = loadIsolatedMethod("suspendingFunction")
+        val instance = method.declaringClass.getDeclaredConstructor().newInstance()
 
         val result = KotlinReflectionUtils.invokeKotlinSuspendingFunction(method, instance, emptyArray())
 
@@ -52,15 +55,8 @@ class KotlinReflectionUtilsCrossClassLoaderTests {
 
     @Test
     fun `invokes suspend function returning unit across class loaders`() {
-        val isolatedClassLoader = createIsolatedClassLoader()
-
-        val isolatedContinuation = Class.forName("kotlin.coroutines.Continuation", false, isolatedClassLoader)
-        val isolatedClass =
-            isolatedClassLoader.loadClass(
-                "org.junit.platform.commons.util.SuspendFunctionTestCase"
-            )
-        val method = isolatedClass.getDeclaredMethod("suspendingUnitFunction", isolatedContinuation)
-        val instance = isolatedClass.getDeclaredConstructor().newInstance()
+        val method = loadIsolatedMethod("suspendingUnitFunction")
+        val instance = method.declaringClass.getDeclaredConstructor().newInstance()
 
         val result = KotlinReflectionUtils.invokeKotlinSuspendingFunction(method, instance, emptyArray())
 
@@ -70,46 +66,58 @@ class KotlinReflectionUtilsCrossClassLoaderTests {
 
     @Test
     fun `invokes suspend function with arguments across class loaders`() {
-        val isolatedClassLoader = createIsolatedClassLoader()
-
-        val isolatedContinuation = Class.forName("kotlin.coroutines.Continuation", false, isolatedClassLoader)
-        val isolatedClass =
-            isolatedClassLoader.loadClass(
-                "org.junit.platform.commons.util.SuspendFunctionTestCase"
+        val method =
+            loadIsolatedMethod(
+                "suspendingFunctionWithArgs",
+                Int::class.javaPrimitiveType!!,
+                String::class.java
             )
-        val method = isolatedClass.getDeclaredMethod(
-            "suspendingFunctionWithArgs",
-            Int::class.javaPrimitiveType,
-            String::class.java,
-            isolatedContinuation
-        )
-        val instance = isolatedClass.getDeclaredConstructor().newInstance()
+        val instance = method.declaringClass.getDeclaredConstructor().newInstance()
 
-        val result = KotlinReflectionUtils.invokeKotlinSuspendingFunction(
-            method, instance, arrayOf<Any>(39, "miku-kawaii")
-        )
+        val result =
+            KotlinReflectionUtils.invokeKotlinSuspendingFunction(
+                method,
+                instance,
+                arrayOf<Any>(39, "miku-kawaii")
+            )
 
         assertEquals("39-miku-kawaii", result)
     }
 
     @Test
     fun `invokes truly suspending function across class loaders`() {
-        val isolatedClassLoader = createIsolatedClassLoader()
+        val method = loadIsolatedMethod("suspendingFunctionWithRealDelay")
+        val instance = method.declaringClass.getDeclaredConstructor().newInstance()
 
+        val result = KotlinReflectionUtils.invokeKotlinSuspendingFunction(method, instance, emptyArray())
+
+        assertEquals("delayed", result)
+    }
+
+    @Test
+    fun `propagates truly suspending function exception across class loaders`() {
+        val method = loadIsolatedMethod("suspendingFunctionWithRealFailure")
+        val instance = method.declaringClass.getDeclaredConstructor().newInstance()
+
+        val exception =
+            assertThrows(IllegalStateException::class.java) {
+                KotlinReflectionUtils.invokeKotlinSuspendingFunction(method, instance, emptyArray())
+            }
+
+        assertEquals("failed", exception.message)
+    }
+
+    private fun loadIsolatedMethod(
+        name: String,
+        vararg parameterTypes: Class<*>
+    ): java.lang.reflect.Method {
+        val isolatedClassLoader = createIsolatedClassLoader()
         val isolatedContinuation = Class.forName("kotlin.coroutines.Continuation", false, isolatedClassLoader)
         val isolatedClass =
             isolatedClassLoader.loadClass(
                 "org.junit.platform.commons.util.SuspendFunctionTestCase"
             )
-        val method = isolatedClass.getDeclaredMethod(
-            "suspendingFunctionWithRealDelay",
-            isolatedContinuation
-        )
-        val instance = isolatedClass.getDeclaredConstructor().newInstance()
-
-        val result = KotlinReflectionUtils.invokeKotlinSuspendingFunction(method, instance, emptyArray())
-
-        assertEquals("delayed", result)
+        return isolatedClass.getDeclaredMethod(name, *parameterTypes, isolatedContinuation)
     }
 
     private fun createIsolatedClassLoader(): URLClassLoader {
@@ -121,24 +129,30 @@ class KotlinReflectionUtilsCrossClassLoaderTests {
 }
 
 class SuspendFunctionTestCase {
-    suspend fun suspendingFunction(): String {
-        return "hello"
-    }
+    suspend fun suspendingFunction(): String = "hello"
 
     suspend fun suspendingUnitFunction() {
         // do nothing...
     }
 
-    suspend fun suspendingFunctionWithArgs(a: Int, b: String): String {
-        return "$a-$b"
-    }
+    suspend fun suspendingFunctionWithArgs(
+        a: Int,
+        b: String
+    ): String = "$a-$b"
 
-    suspend fun suspendingFunctionWithRealDelay(): String {
-        return suspendCoroutine<String> { continuation ->
+    suspend fun suspendingFunctionWithRealDelay(): String =
+        suspendCoroutine<String> { continuation ->
             Thread {
                 Thread.sleep(123)
                 continuation.resume("delayed")
             }.start()
         }
-    }
+
+    suspend fun suspendingFunctionWithRealFailure(): String =
+        suspendCoroutine<String> { continuation ->
+            Thread {
+                Thread.sleep(123)
+                continuation.resumeWithException(IllegalStateException("failed"))
+            }.start()
+        }
 }

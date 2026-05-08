@@ -22,12 +22,15 @@ import static org.junit.platform.commons.util.ReflectionUtils.EMPTY_CLASS_ARRAY;
 import static org.junit.platform.commons.util.ReflectionUtils.getUnderlyingCause;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -55,6 +58,60 @@ class KotlinFunctionUtils {
 
 	static Type getGenericReturnType(Method method) {
 		return getJavaType(getKotlinFunction(method).getReturnType());
+	}
+
+	static Class<?> getReturnTypeFromContinuation(Method method) {
+		return toRawReturnType(getGenericReturnTypeFromContinuation(method));
+	}
+
+	static Type getGenericReturnTypeFromContinuation(Method method) {
+		var parameterCount = method.getParameterCount();
+		if (parameterCount == 0) {
+			return Object.class;
+		}
+		var continuationType = method.getGenericParameterTypes()[parameterCount - 1];
+		if (continuationType instanceof ParameterizedType parameterizedType) {
+			var typeArguments = parameterizedType.getActualTypeArguments();
+			if (typeArguments.length == 1) {
+				return normalizeKotlinUnit(unwrapWildcardType(typeArguments[0]));
+			}
+		}
+		return Object.class;
+	}
+
+	private static Type unwrapWildcardType(Type type) {
+		if (type instanceof WildcardType wildcardType) {
+			var lowerBounds = wildcardType.getLowerBounds();
+			if (lowerBounds.length == 1) {
+				return lowerBounds[0];
+			}
+			var upperBounds = wildcardType.getUpperBounds();
+			if (upperBounds.length == 1) {
+				return upperBounds[0];
+			}
+		}
+		return type;
+	}
+
+	private static Type normalizeKotlinUnit(Type type) {
+		if (type instanceof Class<?> clazz && Unit.class.getName().equals(clazz.getName())) {
+			return void.class;
+		}
+		return type;
+	}
+
+	private static Class<?> toRawReturnType(Type type) {
+		if (type instanceof Class<?> clazz) {
+			return clazz;
+		}
+		if (type instanceof ParameterizedType parameterizedType
+				&& parameterizedType.getRawType() instanceof Class<?> clazz) {
+			return clazz;
+		}
+		if (type instanceof GenericArrayType) {
+			return Object[].class;
+		}
+		return Object.class;
 	}
 
 	static Parameter[] getParameters(Method method) {
@@ -169,8 +226,8 @@ class KotlinFunctionUtils {
 
 			var future = new CompletableFuture<Object>();
 
-			var continuationProxy = Proxy.newProxyInstance(methodClassLoader,
-				new Class<?>[] { continuationClass }, new ContinuationInvocationHandler(future, methodClassLoader));
+			var continuationProxy = Proxy.newProxyInstance(methodClassLoader, new Class<?>[] { continuationClass },
+				new ContinuationInvocationHandler(future, methodClassLoader));
 
 			int argCount = (args != null) ? args.length : 0;
 			Object[] invokeArgs = new Object[argCount + 1];
@@ -244,17 +301,11 @@ class KotlinFunctionUtils {
 			// Called when the suspend function completes or throws.
 			if ("resumeWith".equals(methodName) && args.length == 1) {
 				Object result = args[0];
-				if (result != null && result.getClass().getName().equals("kotlin.Result")) {
+				if (isKotlinResultFailure(result)) {
 					try {
-						Method exceptionOrNull = result.getClass().getMethod("exceptionOrNull");
-						Throwable t = (Throwable) exceptionOrNull.invoke(result);
-						if (t != null) {
-							this.future.completeExceptionally(t);
-						}
-						else {
-							Method getOrThrow = result.getClass().getMethod("getOrThrow");
-							this.future.complete(getOrThrow.invoke(result));
-						}
+						Field exception = result.getClass().getDeclaredField("exception");
+						exception.setAccessible(true);
+						this.future.completeExceptionally((Throwable) exception.get(result));
 					}
 					catch (ReflectiveOperationException ex) {
 						this.future.completeExceptionally(ex);
@@ -272,15 +323,16 @@ class KotlinFunctionUtils {
 					return dispatcher;
 				}
 				// Fallback to EmptyCoroutineContext
-				Class<?> emptyContextClass = Class.forName(
-				    "kotlin.coroutines.EmptyCoroutineContext",
-					false,
-					this.classLoader
-				);
+				Class<?> emptyContextClass = Class.forName("kotlin.coroutines.EmptyCoroutineContext", false,
+					this.classLoader);
 				return emptyContextClass.getDeclaredField("INSTANCE").get(null);
 			}
 			throw new UnsupportedOperationException(methodName);
 		}
+	}
+
+	private static boolean isKotlinResultFailure(@Nullable Object result) {
+		return result != null && "kotlin.Result$Failure".equals(result.getClass().getName());
 	}
 
 	// Loads Dispatchers.Default from the target ClassLoader, or returns null if unavailable

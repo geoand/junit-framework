@@ -10,7 +10,6 @@
 
 package org.junit.platform.commons.util;
 
-import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static org.apiguardian.api.API.Status.INTERNAL;
 import static org.junit.platform.commons.util.ReflectionUtils.isInnerClass;
@@ -25,7 +24,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -156,6 +154,13 @@ public final class AnnotationUtils {
 		A annotation = element.getDeclaredAnnotation(annotationType);
 		if (annotation != null) {
 			return Optional.of(annotation);
+		}
+
+		// Directly present but loaded from different ClassLoaders?
+		Optional<A> crossClassLoaderAnnotation = CrossClassLoaderAnnotationUtils.findAnnotation(element,
+			annotationType);
+		if (crossClassLoaderAnnotation.isPresent()) {
+			return crossClassLoaderAnnotation;
 		}
 
 		// Meta-present on directly present annotations?
@@ -338,22 +343,42 @@ public final class AnnotationUtils {
 			Class<? extends Annotation> candidateAnnotationType = candidate.annotationType();
 			if (!isInJavaLangAnnotationPackage(candidateAnnotationType) && visited.add(candidate)) {
 				// Exact match?
-				if (candidateAnnotationType.equals(annotationType)) {
+				if (candidateAnnotationType.equals(annotationType)
+						|| CrossClassLoaderAnnotationUtils.isSameAnnotationType(candidateAnnotationType,
+							annotationType)) {
+					if (!candidateAnnotationType.equals(annotationType)) {
+						candidate = CrossClassLoaderAnnotationUtils.createProxy(annotationType, candidate);
+					}
 					found.add(annotationType.cast(candidate));
 				}
 				// Container?
-				else if (candidateAnnotationType.equals(containerType)) {
+				else if (candidateAnnotationType.equals(containerType)
+						|| CrossClassLoaderAnnotationUtils.isSameAnnotationType(candidateAnnotationType,
+							containerType)) {
 					// Note: it's not a legitimate containing annotation type if it doesn't declare
 					// a 'value' attribute that returns an array of the contained annotation type.
 					// See https://docs.oracle.com/javase/specs/jls/se8/html/jls-9.html#jls-9.6.3
-					Method method = ReflectionUtils.tryToGetMethod(containerType, "value").getOrThrow(
-						cause -> new JUnitException(
-							"Container annotation type '%s' must declare a 'value' attribute of type %s[].".formatted(
-								containerType, annotationType),
-							cause));
+					Method method = ReflectionUtils.tryToGetMethod(
+						candidateAnnotationType.equals(containerType) ? containerType : candidateAnnotationType,
+						"value").getOrThrow(
+							cause -> new JUnitException(
+								"Container annotation type '%s' must declare a 'value' attribute of type %s[].".formatted(
+									containerType, annotationType),
+								cause));
 
 					Annotation[] containedAnnotations = (Annotation[]) ReflectionUtils.invokeMethod(method, candidate);
-					found.addAll((Collection<? extends A>) asList(requireNonNull(containedAnnotations)));
+					requireNonNull(containedAnnotations);
+					List<A> mappedAnnotations = new java.util.ArrayList<>(containedAnnotations.length);
+					for (int i = 0; i < containedAnnotations.length; i++) {
+						if (!containedAnnotations[i].annotationType().equals(annotationType)) {
+							mappedAnnotations.add(
+								CrossClassLoaderAnnotationUtils.createProxy(annotationType, containedAnnotations[i]));
+						}
+						else {
+							mappedAnnotations.add(annotationType.cast(containedAnnotations[i]));
+						}
+					}
+					found.addAll(mappedAnnotations);
 				}
 				// Nested container annotation?
 				else if (isRepeatableAnnotationContainer(candidateAnnotationType)) {

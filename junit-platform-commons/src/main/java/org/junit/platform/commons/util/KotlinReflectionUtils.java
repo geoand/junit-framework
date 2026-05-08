@@ -21,6 +21,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.Type;
 import java.util.Arrays;
+import java.util.Objects;
 
 import org.apiguardian.api.API;
 import org.jspecify.annotations.Nullable;
@@ -78,7 +79,8 @@ public class KotlinReflectionUtils {
 		if (!method.isSynthetic() && kotlinCoroutineContinuation != null && isKotlinType(method.getDeclaringClass())) {
 			int parameterCount = method.getParameterCount();
 			return parameterCount > 0 //
-					&&  kotlinCoroutineContinuation.getName().equals(method.getParameterTypes()[parameterCount - 1].getName());
+					&& kotlinCoroutineContinuation.getName().equals(
+						method.getParameterTypes()[parameterCount - 1].getName());
 		}
 		return false;
 	}
@@ -131,16 +133,18 @@ public class KotlinReflectionUtils {
 			return false;
 		}
 
-		if (clazz.getClassLoader().equals(kotlinMetadata.getClassLoader())) {
+		if (Objects.equals(clazz.getClassLoader(), kotlinMetadata.getClassLoader())) {
 			return clazz.getDeclaredAnnotation(kotlinMetadata) != null;
-		} else {
-			try {
-				@SuppressWarnings("unchecked") Class<? extends Annotation> kotlinMetadataFromProperCL = (Class<? extends Annotation>) Class.forName(kotlinMetadata.getName(), false, clazz.getClassLoader());
-				return clazz.getDeclaredAnnotation(kotlinMetadataFromProperCL) != null;
-			}
-			catch (Exception ignored) {
-				return false;
-			}
+		}
+
+		try {
+			@SuppressWarnings("unchecked")
+			Class<? extends Annotation> kotlinMetadataFromProperCL = (Class<? extends Annotation>) Class.forName(
+				kotlinMetadata.getName(), false, clazz.getClassLoader());
+			return clazz.getDeclaredAnnotation(kotlinMetadataFromProperCL) != null;
+		}
+		catch (Exception ignored) {
+			return false;
 		}
 	}
 
@@ -150,21 +154,33 @@ public class KotlinReflectionUtils {
 	}
 
 	public static Class<?> getKotlinSuspendingFunctionReturnType(Method method) {
+		if (KotlinFunctionUtils.isCrossClassLoader(method)) {
+			return KotlinFunctionUtils.getReturnTypeFromContinuation(method);
+		}
 		requireKotlinReflect(method);
 		return KotlinFunctionUtils.getReturnType(method);
 	}
 
 	public static Type getKotlinSuspendingFunctionGenericReturnType(Method method) {
+		if (KotlinFunctionUtils.isCrossClassLoader(method)) {
+			return KotlinFunctionUtils.getGenericReturnTypeFromContinuation(method);
+		}
 		requireKotlinReflect(method);
 		return KotlinFunctionUtils.getGenericReturnType(method);
 	}
 
 	public static Parameter[] getKotlinSuspendingFunctionParameters(Method method) {
+		if (KotlinFunctionUtils.isCrossClassLoader(method)) {
+			return KotlinFunctionUtils.getParameters(method);
+		}
 		requireKotlinReflect(method);
 		return KotlinFunctionUtils.getParameters(method);
 	}
 
 	public static Class<?>[] getKotlinSuspendingFunctionParameterTypes(Method method) {
+		if (KotlinFunctionUtils.isCrossClassLoader(method)) {
+			return KotlinFunctionUtils.getParameterTypes(method);
+		}
 		requireKotlinReflect(method);
 		return KotlinFunctionUtils.getParameterTypes(method);
 	}
@@ -174,8 +190,9 @@ public class KotlinReflectionUtils {
 		if (!KotlinFunctionUtils.isCrossClassLoader(method)) {
 			requireKotlinReflect(method);
 			requireKotlinxCoroutines(method);
-		} else {
-		    // fallback for cross-classpath cases does not require kotlin-reflect or kotlinx-coroutines, so just skip
+		}
+		else {
+			// fallback for cross-classpath cases does not require kotlin-reflect or kotlinx-coroutines, so just skip
 		}
 		return KotlinFunctionUtils.invokeKotlinSuspendingFunction(method, target, args);
 	}
